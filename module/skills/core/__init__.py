@@ -1,6 +1,7 @@
 """Public atomic-skill lifecycle and evidence contracts."""
 
 from .base import AtomicSkillBase, SkillTraceRecorder
+from .clock import Clock, ManualClock, SystemClock
 from .contracts import (
     AtomicSkill,
     AtomicSkillDescriptor,
@@ -18,7 +19,10 @@ __all__ = [
     "AtomicSkillFailureCode",
     "AtomicSkillResult",
     "AtomicSkillStatus",
+    "Clock",
+    "ManualClock",
     "SkillTraceEvent",
     "SkillTraceEventKind",
     "SkillTraceRecorder",
+    "SystemClock",
 ]

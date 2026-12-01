@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Mapping
 
-from module.robotics.clock import Clock, SystemClock
+from .clock import Clock, SystemClock
 
 from .contracts import (
     AtomicSkillDescriptor,
@@ -93,6 +93,7 @@ class AtomicSkillBase(ABC):
         *,
         status: AtomicSkillStatus,
         failure_code: AtomicSkillFailureCode | None = None,
+        detail_code: str | None = None,
         message: str = "",
         output: Mapping[str, object] | None = None,
     ) -> AtomicSkillResult:
@@ -103,6 +104,7 @@ class AtomicSkillBase(ABC):
             success=status is AtomicSkillStatus.SUCCEEDED,
             duration_s=recorder.duration_s,
             failure_code=failure_code,
+            detail_code=detail_code,
             message=message,
             output={} if output is None else output,
             trace=recorder.events,

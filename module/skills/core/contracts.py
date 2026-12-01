@@ -91,31 +91,11 @@ class AtomicSkillStatus(str, Enum):
 class AtomicSkillFailureCode(str, Enum):
     INVALID_REQUEST = "invalid_request"
     PRECONDITION_FAILED = "precondition_failed"
-    TARGET_STALE = "target_stale"
-    TARGET_OCCLUDED = "target_occluded"
-    DEPTH_UNAVAILABLE = "depth_unavailable"
     PERCEPTION_UNAVAILABLE = "perception_unavailable"
-    NO_HARVESTABLE_TARGET = "no_harvestable_target"
-    CANDIDATE_SET_STALE = "candidate_set_stale"
-    REACHABILITY_UNKNOWN = "reachability_unknown"
-    VIEWPOINT_INSUFFICIENT = "viewpoint_insufficient"
-    VIEWPOINTS_EXHAUSTED = "viewpoints_exhausted"
-    VIEWPOINT_UNREACHABLE = "viewpoint_unreachable"
-    VIEW_POSE_NOT_REACHED = "view_pose_not_reached"
-    CLEARANCE_CONTEXT_MISSING = "clearance_context_missing"
-    CLEARANCE_SCENE_STALE = "clearance_scene_stale"
-    CLEARANCE_BLOCKED = "clearance_blocked"
-    CLEARANCE_IK_UNREACHABLE = "clearance_ik_unreachable"
     SAFETY_REJECTED = "safety_rejected"
     CONTROL_BUSY = "control_busy"
     COMMAND_FAILED = "command_failed"
-    PAYLOAD_UNSTABLE = "payload_unstable"
-    PAYLOAD_DROPPED = "payload_dropped"
-    TRANSPORT_POSE_NOT_REACHED = "transport_pose_not_reached"
-    RESET_HAND_NOT_EMPTY = "reset_hand_not_empty"
-    RESET_POSE_NOT_REACHED = "reset_pose_not_reached"
-    CONTAINER_UNAVAILABLE = "container_unavailable"
-    PLACEMENT_UNCONFIRMED = "placement_unconfirmed"
+    VERIFICATION_FAILED = "verification_failed"
     TIMED_OUT = "timed_out"
     CANCELLED = "cancelled"
     INFRASTRUCTURE_ERROR = "infrastructure_error"
@@ -222,6 +202,7 @@ class AtomicSkillResult:
     success: bool
     duration_s: float
     failure_code: AtomicSkillFailureCode | None = None
+    detail_code: str | None = None
     message: str = ""
     output: Mapping[str, object] = field(default_factory=dict)
     trace: tuple[SkillTraceEvent, ...] = ()
@@ -248,6 +229,12 @@ class AtomicSkillResult:
                     field_name="failure_code",
                 ),
             )
+        if self.detail_code is not None:
+            object.__setattr__(
+                self,
+                "detail_code",
+                _non_empty(self.detail_code, field_name="detail_code"),
+            )
         if isinstance(self.duration_s, bool) or not isinstance(self.duration_s, (int, float)):
             raise TypeError("duration_s must be a real number")
         if float(self.duration_s) < 0.0:
@@ -255,8 +242,8 @@ class AtomicSkillResult:
         object.__setattr__(self, "duration_s", float(self.duration_s))
         if self.success != (self.status is AtomicSkillStatus.SUCCEEDED):
             raise ValueError("success must agree with status")
-        if self.success and self.failure_code is not None:
-            raise ValueError("successful result cannot have failure_code")
+        if self.success and (self.failure_code is not None or self.detail_code is not None):
+            raise ValueError("successful result cannot have failure_code or detail_code")
         if not self.success and self.failure_code is None:
             raise ValueError("unsuccessful result requires failure_code")
         object.__setattr__(self, "message", str(self.message)[:_MAX_SUMMARY_TEXT])
@@ -277,6 +264,7 @@ class AtomicSkillResult:
             "success": self.success,
             "duration_s": self.duration_s,
             "failure_code": None if self.failure_code is None else self.failure_code.value,
+            "detail_code": self.detail_code,
             "message": self.message,
             "output": dict(self.output),
             "trace": [event.as_dict() for event in self.trace],

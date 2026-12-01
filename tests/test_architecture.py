@@ -1,4 +1,4 @@
-"""Static guardrails for the dependency and offline-execution boundaries."""
+"""Static guardrails for the core Agent dependency and offline boundaries."""
 
 from __future__ import annotations
 
@@ -13,32 +13,7 @@ from module.agent import MODEL_REGISTRY
 from module.tools.env import ENV_REGISTRY
 from module.tools.manipulation import MANIPULATION_REGISTRY
 from module.tools.perception import PERCEPTION_REGISTRY
-from module.robotics import (
-    ARM_PORT_REGISTRY,
-    HAND_PORT_REGISTRY,
-    ROBOTICS_REGISTRY,
-    TACTILE_PORT_REGISTRY,
-)
-from module.skills.tomato_pick import SKILL_REGISTRY
-from module.skills import ATOMIC_SKILL_REGISTRY
-from module.skills.harvest_cycle import (
-    CLEARANCE_SCENE_REGISTRY,
-    DROPPED_PAYLOAD_OBSERVATION_REGISTRY,
-    PLACEMENT_VERIFIER_REGISTRY,
-    TARGET_OBSERVATION_REGISTRY,
-)
-from module.skills.system_self_check import (
-    CAMERA_HEALTH_REGISTRY,
-    EMERGENCY_STOP_HEALTH_REGISTRY,
-    VISION_WORKER_HEALTH_REGISTRY,
-)
 from task import TASK_REGISTRY
-from task.agri_pick.factory import (
-    PERCEPTION_REGISTRY as TOMATO_PERCEPTION_REGISTRY,
-    PLANNER_REGISTRY,
-    SAFETY_REGISTRY,
-    VERIFIER_REGISTRY,
-)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,11 +97,20 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             imports,
         )
 
+    def test_skill_core_layer_is_isolated_from_agent_runtime_task_and_hardware(
+        self,
+    ) -> None:
+        imports: set[str] = set()
+        for path in (ROOT / "module/skills/core").rglob("*.py"):
+            imports.update(imported_modules(path))
+        forbidden_prefixes = ("module.agent", "module.runtime", "module.robotics", "task")
+        self.assertFalse(
+            any(name.startswith(forbidden_prefixes) for name in imports),
+            imports,
+        )
+
     def test_core_has_no_third_party_sdk_or_heavy_runtime_imports(self) -> None:
         imports: set[str] = set()
-        # Isaac/PPO entry points under ``script`` intentionally import Torch and
-        # Isaac Lab inside the isolated simulation runtime.  The import boundary
-        # guarded here is the reusable Agent/DTO/Task core.
         for root_name in ("module", "proto", "task"):
             for path in (ROOT / root_name).rglob("*.py"):
                 imports.update(imported_modules(path))
@@ -159,70 +143,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         self.assertEqual({"mock"}, set(ENV_REGISTRY))
         self.assertEqual({"mock"}, set(PERCEPTION_REGISTRY))
         self.assertEqual({"mock"}, set(MANIPULATION_REGISTRY))
-        self.assertEqual(
-            {
-                "locate_target",
-                "agri_pick",
-                "harvest_cycle",
-                "hardware_capability_validation",
-                "hardware_read_only_validation",
-            },
-            set(TASK_REGISTRY),
-        )
-        self.assertEqual(
-            {
-                "mock",
-                "fake_gateway",
-                "linkbot_g20_shadow",
-                "linkbot_g20_hardware",
-            },
-            set(ROBOTICS_REGISTRY),
-        )
-        self.assertEqual({"mock"}, set(ARM_PORT_REGISTRY))
-        self.assertEqual({"mock"}, set(HAND_PORT_REGISTRY))
-        self.assertEqual({"mock"}, set(TACTILE_PORT_REGISTRY))
-        self.assertEqual(
-            {"mock", "profile", "torch_export", "torchscript"},
-            set(SKILL_REGISTRY),
-        )
-        self.assertEqual(
-            {
-                "system_self_check",
-                "active_view_reposition",
-                "select_harvest_target",
-                "move_to_pick_ready",
-                "localize_dropped_payload",
-                "pregrasp_clearance_check",
-                "reset_for_next_target",
-                "target_reobserve",
-                "transport_payload",
-                "safe_retract",
-                "payload_retreat",
-                "payload_place",
-            },
-            set(ATOMIC_SKILL_REGISTRY),
-        )
-        self.assertEqual({"mock", "orbbec_viewer"}, set(CAMERA_HEALTH_REGISTRY))
-        self.assertEqual({"mock"}, set(EMERGENCY_STOP_HEALTH_REGISTRY))
-        self.assertEqual(
-            {"mock", "loopback"}, set(VISION_WORKER_HEALTH_REGISTRY)
-        )
-        self.assertEqual(
-            {"mock", "tomato_vision_replay", "tomato_vision_worker"},
-            set(TARGET_OBSERVATION_REGISTRY),
-        )
-        self.assertEqual({"mock"}, set(PLACEMENT_VERIFIER_REGISTRY))
-        self.assertEqual(
-            {"mock", "observation_pointcloud"}, set(CLEARANCE_SCENE_REGISTRY)
-        )
-        self.assertEqual({"mock"}, set(DROPPED_PAYLOAD_OBSERVATION_REGISTRY))
-        self.assertEqual(
-            {"mock", "tomato_vision_replay", "tomato_vision_worker"},
-            set(TOMATO_PERCEPTION_REGISTRY),
-        )
-        self.assertEqual({"mock", "training_distribution"}, set(PLANNER_REGISTRY))
-        self.assertEqual({"mock"}, set(SAFETY_REGISTRY))
-        self.assertEqual({"mock", "independent"}, set(VERIFIER_REGISTRY))
+        self.assertEqual({"locate_target"}, set(TASK_REGISTRY))
 
     def test_shipped_config_contains_no_credential_fields(self) -> None:
         secret_names = {
