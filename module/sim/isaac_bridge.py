@@ -150,6 +150,12 @@ class IsaacSimBridgeBackend:
             proc.wait(timeout=5.0)
         except Exception:
             pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     def _stop_worker(self) -> None:
         proc = self._proc
