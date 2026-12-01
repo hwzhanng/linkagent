@@ -59,9 +59,10 @@ class CurationSummary:
     grades_applied: tuple[tuple[str, str], ...]
     promoted_executable_ids: tuple[str, ...]
     promoted_playbook_ids: tuple[str, ...]
-    rejected_reasons: tuple[str, ...]
-    library_hash_before: str
-    library_hash_after: str
+    applied_edit_ids: tuple[str, ...] = ()
+    rejected_reasons: tuple[str, ...] = ()
+    library_hash_before: str = ""
+    library_hash_after: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +70,7 @@ class CurationSummary:
             "grades_applied": [list(pair) for pair in self.grades_applied],
             "promoted_executable_ids": list(self.promoted_executable_ids),
             "promoted_playbook_ids": list(self.promoted_playbook_ids),
+            "applied_edit_ids": list(self.applied_edit_ids),
             "rejected_reasons": list(self.rejected_reasons),
             "library_hash_before": self.library_hash_before,
             "library_hash_after": self.library_hash_after,
@@ -110,10 +112,19 @@ class ProposerRunner:
         changelog_lines: list[str] = []
         consulted_all: list[str] = []
 
+        # Stage 0: Benign one-seed exploration probe -> task_analysis.md (ASPIRE task-exploration.md)
+        explore_context = self._run_stage0_exploration(
+            task_spec=task_spec,
+            task_dir=task_dir,
+            library_store=library_store,
+            probe_seed=dev_seeds[0],
+        )
+
         # Version 00: initial program
         cand = self._strategy.propose_initial(
             task_spec=task_spec,
             library_store=library_store,
+            explore_context=explore_context,
         )
         consulted_all.extend(cand.consulted_skill_ids)
         (code_dir / "v00_initial.py").write_text(cand.program_code, encoding="utf-8")
@@ -234,6 +245,64 @@ class ProposerRunner:
             iterations_used=iterations,
         )
 
+    def _run_stage0_exploration(
+        self,
+        *,
+        task_spec: GreenhouseTaskSpec,
+        task_dir: Path,
+        library_store: SkillLibraryStore,
+        probe_seed: int,
+    ) -> dict[str, Any]:
+        """Run a non-destructive read-only scene snapshot on dev_seeds[0] (ASPIRE Stage 0)."""
+
+        probe_code = (
+            "ctx = get_task_context()\n"
+            "zones = list_zones()\n"
+            "robot = get_robot_state()\n"
+            "first_zone = ctx['target_zones'][0]\n"
+            "navigate_to_zone(first_zone, bay_index=2)\n"
+            "sample_scan = scan_zone(first_zone, min_ripeness=0.0, max_results=6)\n"
+            "navigate_to_workbench()\n"
+            "wb = inspect_workbench()\n"
+            "result = {\n"
+            "    'task_language': ctx['description'],\n"
+            "    'zones': zones.get('zones', []),\n"
+            "    'bays_per_zone': zones.get('bays_per_zone'),\n"
+            "    'initial_location': robot.get('location'),\n"
+            "    'sample_tomato_count_in_view': sample_scan.get('total_matching_in_view', 0),\n"
+            "    'sample_tomatoes': sample_scan.get('tomatoes', [])[:3],\n"
+            "    'workbench_bins': [b['bin_id'] for b in wb.get('bins', [])],\n"
+            "}\n"
+        )
+        probe_eval = self._evaluator.evaluate_program(
+            task_spec=task_spec,
+            program_source=probe_code,
+            seeds=(probe_seed,),
+            partition="dev",
+            output_root=task_dir / "debug" / "explore",
+            library_store=library_store,
+            record_keyframes=True,
+        )
+        summary: dict[str, Any] = {
+            "task_id": task_spec.task_id,
+            "target_zones": list(task_spec.target_zones),
+            "required_grades": list(task_spec.required_grades),
+            "max_steps": task_spec.max_steps,
+            "probe_steps_used": probe_eval.outcomes[0].steps_used if probe_eval.outcomes else 0,
+            "probe_keyframes": list(probe_eval.sample_keyframe_refs),
+        }
+        analysis_md = (
+            f"# Initial Task Analysis: {task_spec.task_id}\n\n"
+            f"- Authoritative description: {task_spec.description}\n"
+            f"- Family / goal_type: `{task_spec.family}` / `{task_spec.goal_type}`\n"
+            f"- Target zones: {list(task_spec.target_zones)}\n"
+            f"- Target count & grades: {task_spec.target_count} × {list(task_spec.required_grades)}\n"
+            f"- Step budget ceiling: {task_spec.max_steps}\n"
+            f"- Provisional note: derived from one development probe; verify across all dev seeds.\n"
+        )
+        (task_dir / "task_analysis.md").write_text(analysis_md, encoding="utf-8")
+        return summary
+
 
 def sanitize_proposal_for_verifier(report: SkillReport) -> tuple[str, str]:
     """Strip seed numbers and proposer file references before blind verification."""
@@ -268,6 +337,20 @@ def sanitize_proposal_for_verifier(report: SkillReport) -> tuple[str, str]:
         lines.append("```python")
         lines.append(pb.snippet.strip())
         lines.append("```")
+        lines.append("")
+
+    for edit in report.proposed_edits:
+        lines.append(f"### Skill Edit ({edit.target_kind}): `{edit.target_id}`")
+        lines.append(f"- Reason: {_scrub_text(edit.reason)}")
+        if edit.updated_trigger is not None:
+            lines.append(f"- Updated trigger: {_scrub_text(edit.updated_trigger)}")
+        if edit.updated_precondition_code is not None:
+            lines.append(f"- Updated precondition: `{edit.updated_precondition_code.strip()}`")
+        if edit.updated_code_or_snippet is not None:
+            lines.append("")
+            lines.append("```python")
+            lines.append(edit.updated_code_or_snippet.strip())
+            lines.append("```")
         lines.append("")
 
     text = "\n".join(lines)
@@ -424,6 +507,7 @@ class SkillCurator:
         )
         promoted_execs: list[str] = []
         promoted_pbs: list[str] = []
+        applied_edits: list[str] = []
         rejected: list[str] = []
 
         if not report.has_proposals:
@@ -432,6 +516,7 @@ class SkillCurator:
                 grades_applied=grades_applied,
                 promoted_executable_ids=(),
                 promoted_playbook_ids=(),
+                applied_edit_ids=(),
                 rejected_reasons=(),
                 library_hash_before=hash_before,
                 library_hash_after=self._store.library_hash,
@@ -446,6 +531,7 @@ class SkillCurator:
                 grades_applied=grades_applied,
                 promoted_executable_ids=(),
                 promoted_playbook_ids=(),
+                applied_edit_ids=(),
                 rejected_reasons=tuple(rejected),
                 library_hash_before=hash_before,
                 library_hash_after=self._store.library_hash,
@@ -460,6 +546,7 @@ class SkillCurator:
                 grades_applied=grades_applied,
                 promoted_executable_ids=(),
                 promoted_playbook_ids=(),
+                applied_edit_ids=(),
                 rejected_reasons=tuple(rejected),
                 library_hash_before=hash_before,
                 library_hash_after=self._store.library_hash,
@@ -479,11 +566,19 @@ class SkillCurator:
             except SkillPromotionError as exc:
                 rejected.append(str(exc))
 
+        for edit in report.proposed_edits:
+            try:
+                self._store.apply_verified_edit(edit, verification=verification)
+                applied_edits.append(f"{edit.target_kind}:{edit.target_id}")
+            except SkillPromotionError as exc:
+                rejected.append(str(exc))
+
         return CurationSummary(
             task_id=report.task_id,
             grades_applied=grades_applied,
             promoted_executable_ids=tuple(promoted_execs),
             promoted_playbook_ids=tuple(promoted_pbs),
+            applied_edit_ids=tuple(applied_edits),
             rejected_reasons=tuple(rejected),
             library_hash_before=hash_before,
             library_hash_after=self._store.library_hash,

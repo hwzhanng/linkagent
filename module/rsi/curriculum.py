@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -332,7 +333,12 @@ class CampaignOrchestrator:
         )
         self._scheduler = CurriculumScheduler()
 
-    def run_campaign(self, tasks: Sequence[GreenhouseTaskSpec]) -> CampaignReport:
+    def run_campaign(
+        self,
+        tasks: Sequence[GreenhouseTaskSpec],
+        *,
+        resume: bool = False,
+    ) -> CampaignReport:
         if not tasks:
             raise ValueError("campaign requires at least one task")
         initial_hash = self._library.library_hash
@@ -374,10 +380,21 @@ class CampaignOrchestrator:
 
         tasks_by_id = {t.task_id: t for t in tasks}
         records = {t.task_id: TaskCampaignRecord(task_id=t.task_id) for t in tasks}
-        pending = list(tasks)
+        state_path = self._run_root / "campaign_state.json"
+        if resume and state_path.is_file():
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            for tid, raw in (saved.get("tasks") or {}).items():
+                if tid in records:
+                    records[tid] = _record_from_dict(raw)
+            for cap in saved.get("covered_capabilities") or ():
+                self._scheduler.mark_capabilities_covered((str(cap),))
+            initial_hash = str(saved.get("initial_library_hash", initial_hash))
+
+        pending = [t for t in tasks if records[t.task_id].status != "done"]
         curation_log: list[CurationSummary] = []
         curriculum_md = self._run_root / "curriculum.md"
-        curriculum_md.write_text("# RSI Curriculum Log\n\n", encoding="utf-8")
+        if not (resume and curriculum_md.is_file()):
+            curriculum_md.write_text("# RSI Curriculum Log\n\n", encoding="utf-8")
 
         # Phases 1 & 2: Dynamic Curriculum -> Stage 1 -> Grade Repair -> Stage 2 Held-out -> Blind Verify -> Promote
         round_idx = 0
@@ -412,8 +429,9 @@ class CampaignOrchestrator:
             # Step 6a FIRST: immediately repair WRONG/MISLEADING grades before dispatching further work!
             grades_applied = self._curator.apply_grades_first(stage1.skill_report)
 
-            # Stage 2: Coordinator-owned frozen held-out evaluation (NEVER fed back to proposer!)
+            # Stage 2: Freeze read-only library snapshot + Coordinator-owned held-out evaluation
             if stage1.dev_result.non_privileged_audit_ok:
+                self._library.freeze_snapshot(task_dir / "validation" / "frozen_library")
                 heldout_eval: BatchEvalResult = self._evaluator.evaluate_program(
                     task_spec=task,
                     program_source=stage1.best_code,
@@ -450,10 +468,15 @@ class CampaignOrchestrator:
                 grades_already_applied=grades_applied,
             )
             curation_log.append(curation)
-            if curation.promoted_executable_ids or curation.promoted_playbook_ids:
+            if (
+                curation.promoted_executable_ids
+                or curation.promoted_playbook_ids
+                or curation.applied_edit_ids
+            ):
                 rec.skill_status = "promoted"
                 rec.promoted_skills.extend(curation.promoted_executable_ids)
                 rec.promoted_skills.extend(curation.promoted_playbook_ids)
+                rec.promoted_skills.extend(curation.applied_edit_ids)
 
             if rec.heldout_pass_rate >= self._config.heldout_target_threshold or (
                 verification is not None
@@ -461,6 +484,7 @@ class CampaignOrchestrator:
             ):
                 self._scheduler.mark_capabilities_covered(task.required_capabilities)
 
+            self._save_state_atomic(records, initial_hash=initial_hash)
             self._write_progress(records)
 
         # Phase 3a: Rerun Sweep (non-destructive rerun against enriched library hash!)
@@ -472,6 +496,7 @@ class CampaignOrchestrator:
                 if (
                     rec.heldout_pass_rate < self._config.heldout_target_threshold
                     and rec.library_hash_at_run != final_phase2_hash
+                    and rec.rerun_library_hash != final_phase2_hash
                 ):
                     rerun_dir = self._run_root / "tasks" / task.task_id / "rerun_02"
                     rerun_s1 = self._proposer.run_task(
@@ -481,6 +506,7 @@ class CampaignOrchestrator:
                         dev_seeds=self._config.dev_seeds,
                         unseen_seeds=self._config.unseen_seeds,
                     )
+                    self._library.freeze_snapshot(rerun_dir / "validation" / "frozen_library")
                     rerun_heldout = self._evaluator.evaluate_program(
                         task_spec=task,
                         program_source=rerun_s1.best_code,
@@ -495,6 +521,7 @@ class CampaignOrchestrator:
                     if rerun_heldout.pass_rate < rec.heldout_pass_rate:
                         rec.harmful_library_regression = True
                     rerun_task_ids.append(task.task_id)
+            self._save_state_atomic(records, initial_hash=initial_hash)
             self._write_progress(records)
 
         # Phase 3b: EvoSearch escalation on tasks still below threshold
@@ -502,7 +529,10 @@ class CampaignOrchestrator:
         if self._config.enable_evosearch:
             for task in tasks:
                 rec = records[task.task_id]
-                if rec.best_heldout_rate < self._config.heldout_target_threshold:
+                if (
+                    rec.best_heldout_rate < self._config.heldout_target_threshold
+                    and rec.evosearch_heldout_pass_rate is None
+                ):
                     task_dir = self._run_root / "tasks" / task.task_id
                     seed_code = (task_dir / "fix_code.py").read_text(encoding="utf-8")
                     evo_dir = task_dir / "evosearch"
@@ -524,6 +554,7 @@ class CampaignOrchestrator:
                     )
                     rec.evosearch_heldout_pass_rate = evo_heldout.pass_rate
                     evosearch_task_ids.append(task.task_id)
+            self._save_state_atomic(records, initial_hash=initial_hash)
             self._write_progress(records)
 
         report = CampaignReport(
@@ -549,6 +580,27 @@ class CampaignOrchestrator:
         )
         return report
 
+    def _save_state_atomic(
+        self,
+        records: dict[str, TaskCampaignRecord],
+        *,
+        initial_hash: str,
+    ) -> None:
+        state = {
+            "schema_version": 1,
+            "initial_library_hash": initial_hash,
+            "current_library_hash": self._library.library_hash,
+            "covered_capabilities": sorted(self._scheduler._covered_capabilities),
+            "tasks": {tid: rec.as_dict() for tid, rec in records.items()},
+        }
+        target = self._run_root / "campaign_state.json"
+        tmp = self._run_root / "campaign_state.json.tmp"
+        tmp.write_text(
+            json.dumps(state, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, target)
+
     def _write_progress(self, records: dict[str, TaskCampaignRecord]) -> None:
         lines = [
             f"# RSI Campaign Progress (library_hash=`{self._library.library_hash}`)",
@@ -566,6 +618,24 @@ class CampaignOrchestrator:
             )
         lines.append("")
         (self._run_root / "progress.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def _record_from_dict(data: dict[str, Any]) -> TaskCampaignRecord:
+    return TaskCampaignRecord(
+        task_id=str(data["task_id"]),
+        status=str(data.get("status", "pending")),
+        skill_status=str(data.get("skill_status", "none")),
+        library_hash_at_run=str(data.get("library_hash_at_run", "")),
+        dev_pass_rate=float(data.get("dev_pass_rate", 0.0)),
+        unseen_pass_rate=float(data.get("unseen_pass_rate", 0.0)),
+        heldout_pass_rate=float(data.get("heldout_pass_rate", 0.0)),
+        overfit_warning=bool(data.get("overfit_warning", False)),
+        rerun_heldout_pass_rate=data.get("rerun_heldout_pass_rate"),
+        rerun_library_hash=data.get("rerun_library_hash"),
+        harmful_library_regression=bool(data.get("harmful_library_regression", False)),
+        evosearch_heldout_pass_rate=data.get("evosearch_heldout_pass_rate"),
+        promoted_skills=list(data.get("promoted_skills") or []),
+    )
 
 
 __all__ = [

@@ -17,6 +17,7 @@ from .models import (
     ExecutableSkillEntry,
     MisfitKind,
     PlaybookEntry,
+    SkillEditProposal,
     SkillGrade,
     SkillGradeRecord,
     SkillLifecycleState,
@@ -247,6 +248,108 @@ class SkillLibraryStore:
         self._render_topic_markdown(promoted.topic)
         self._write_manifest()
         return promoted, lint
+
+    def apply_verified_edit(
+        self,
+        edit: SkillEditProposal,
+        *,
+        verification: VerificationReport,
+    ) -> tuple[ExecutableSkillEntry | PlaybookEntry, LintReport]:
+        """Apply a blind-verified edit to an existing skill or playbook entry."""
+
+        _require_verified(
+            verification,
+            label=f"edit for {edit.target_kind} {edit.target_id!r}",
+        )
+        if edit.target_kind == "executable":
+            existing = self._executables.get(edit.target_id)
+            if existing is None:
+                raise SkillPromotionError(
+                    f"cannot edit missing executable skill {edit.target_id!r}"
+                )
+            patched = replace(
+                existing,
+                trigger=existing.trigger if edit.updated_trigger is None else edit.updated_trigger,
+                precondition_code=(
+                    existing.precondition_code
+                    if edit.updated_precondition_code is None
+                    else edit.updated_precondition_code
+                ),
+                code=(
+                    existing.code
+                    if edit.updated_code_or_snippet is None
+                    else edit.updated_code_or_snippet
+                ),
+                limits=_merge_unique(existing.limits, edit.updated_limits),
+            )
+            return self.promote_executable_skill(patched, verification=verification)
+
+        existing_pb = self._playbooks.get(edit.target_id)
+        if existing_pb is None:
+            raise SkillPromotionError(
+                f"cannot edit missing playbook entry {edit.target_id!r}"
+            )
+        patched_pb = replace(
+            existing_pb,
+            trigger=existing_pb.trigger if edit.updated_trigger is None else edit.updated_trigger,
+            precondition_code=(
+                existing_pb.precondition_code
+                if edit.updated_precondition_code is None
+                else edit.updated_precondition_code
+            ),
+            snippet=(
+                existing_pb.snippet
+                if edit.updated_code_or_snippet is None
+                else edit.updated_code_or_snippet
+            ),
+            limits=_merge_unique(existing_pb.limits, edit.updated_limits),
+        )
+        return self.promote_playbook_entry(patched_pb, verification=verification)
+
+    def freeze_snapshot(self, snapshot_dir: str | Path) -> tuple[Path, str]:
+        """Write an immutable snapshot of all promoted skills + SHA-256 manifest."""
+
+        dest = Path(snapshot_dir).expanduser().resolve()
+        dest.mkdir(parents=True, exist_ok=True)
+        exec_out = dest / "executable"
+        pb_out = dest / "playbook"
+        exec_out.mkdir(parents=True, exist_ok=True)
+        pb_out.mkdir(parents=True, exist_ok=True)
+
+        entries: list[dict[str, object]] = []
+        for e in self.list_promoted_executables():
+            p = exec_out / f"{e.skill_id}.json"
+            raw = json.dumps(e.as_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            p.write_text(raw, encoding="utf-8")
+            entries.append(
+                {
+                    "path": f"executable/{e.skill_id}.json",
+                    "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                }
+            )
+        for pb in self.list_promoted_playbooks():
+            p = pb_out / f"{pb.entry_id}.json"
+            raw = json.dumps(pb.as_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            p.write_text(raw, encoding="utf-8")
+            entries.append(
+                {
+                    "path": f"playbook/{pb.entry_id}.json",
+                    "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                }
+            )
+        manifest_payload = {
+            "schema_version": 1,
+            "library_hash": self.library_hash,
+            "files": entries,
+        }
+        manifest_raw = json.dumps(manifest_payload, indent=2, sort_keys=True) + "\n"
+        manifest_path = dest / "frozen-manifest.json"
+        manifest_path.write_text(manifest_raw, encoding="utf-8")
+        manifest_sha = hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest()
+        (dest / "frozen-manifest.sha256").write_text(
+            f"{manifest_sha}  frozen-manifest.json\n", encoding="utf-8"
+        )
+        return dest, manifest_sha
 
     def apply_grade(self, record: SkillGradeRecord) -> str:
         """Apply Worker out-of-band grading and perform immediate ASPIRE curation."""

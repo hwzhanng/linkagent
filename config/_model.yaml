@@ -24,5 +24,23 @@
       }
     ],
     "final_output": "The configured target was located."
+  },
+  "offline_rsi_greenhouse": {
+    "type": "mock",
+    "tool_sequence": [
+      {
+        "name": "navigate_to_zone",
+        "arguments": {"zone_id": "zone_a", "bay_index": 2}
+      },
+      {
+        "name": "scan_zone",
+        "arguments": {"zone_id": "zone_a", "min_ripeness": 0.8, "max_results": 16}
+      },
+      {
+        "name": "inspect_cluster",
+        "arguments": {"cluster_id": "zone_a_bay02_c0", "viewpoint": "front"}
+      }
+    ],
+    "final_output": "Located and inspected ripe cluster in zone_a."
   }
 }

@@ -9,7 +9,7 @@ from pathlib import Path
 import time
 from typing import Any
 
-from module.sim import GreenhouseBackend
+from module.sim import GreenhouseBackend, IsaacBridgeTimeoutError
 from module.skills.core import Clock, SystemClock
 from module.skills.library import SkillLibraryStore
 from module.skills.sandbox import SkillCodeSandbox, SkillProgramValidator
@@ -34,6 +34,7 @@ class BatchEvalResult:
     failure_clusters: tuple[FailureCluster, ...]
     artifact_dirs: tuple[Path, ...]
     sample_keyframe_refs: tuple[dict[str, str], ...]
+    sample_failed_traces: tuple[dict[str, Any], ...] = ()
 
     @property
     def total_count(self) -> int:
@@ -68,6 +69,7 @@ class BatchEvalResult:
             "failure_clusters": [c.as_dict() for c in self.failure_clusters],
             "outcomes": [o.as_dict() for o in self.outcomes],
             "sample_keyframe_refs": list(self.sample_keyframe_refs),
+            "sample_failed_traces": list(self.sample_failed_traces),
         }
 
 
@@ -148,10 +150,16 @@ class SplitEvaluator:
         outcomes: list[EpisodeOutcome] = []
         artifact_dirs: list[Path] = []
         keyframe_refs: list[dict[str, str]] = []
+        failed_traces: list[dict[str, Any]] = []
 
         for seed in seeds:
             t0 = time.monotonic()
             backend = self._backend_factory()
+            timed_out_msg: str | None = None
+            keyframes: dict[str, bytes] = {}
+            exec_res = None
+            oracle: dict[str, Any] = {}
+            steps_used = 0
             try:
                 backend.reset(task_spec, int(seed))
                 primitives = backend.public_primitives()
@@ -160,7 +168,6 @@ class SplitEvaluator:
                     primitives=primitives,
                     clock=self._clock,
                 )
-                keyframes: dict[str, bytes] = {}
                 if record_keyframes and len(keyframe_refs) < max_sample_keyframes:
                     before_png = backend.capture_keyframe("00_before")
                     if before_png:
@@ -179,37 +186,57 @@ class SplitEvaluator:
 
                 oracle = dict(backend.evaluate_oracle())
                 steps_used = backend.steps_used()
+            except IsaacBridgeTimeoutError as exc:
+                timed_out_msg = str(exc)
+                oracle = {
+                    "task_success": False,
+                    "detail_code": "sim_worker_timeout",
+                    "error": timed_out_msg,
+                }
             finally:
                 backend.close()
 
             wall_s = max(0.0, time.monotonic() - t0)
-            task_success = bool(oracle.get("task_success", False)) and exec_res.ok
-            if not exec_res.ok:
-                term_reason = f"program_error:{exec_res.error_type}"
-                detail_code = exec_res.detail_code or "program_error"
-                failure_code = (
-                    exec_res.failure_code.value
-                    if exec_res.failure_code is not None
-                    else "command_failed"
-                )
-                failing_prim = _last_failed_primitive(exec_res.calls)
-            elif task_success:
-                term_reason = "task_success"
-                detail_code = None
-                failure_code = None
+            if timed_out_msg is not None or exec_res is None:
+                task_success = False
+                term_reason = "timeout_killed_worker"
+                detail_code = "sim_worker_timeout"
+                failure_code = "timed_out"
                 failing_prim = None
+                program_ok = False
+                stdout_str = timed_out_msg or ""
+                calls_tuple = ()
             else:
-                term_reason = "goal_unmet"
-                detail_code = str(oracle.get("detail_code") or "goal_unmet")
-                failure_code = "verification_failed"
-                failing_prim = oracle.get("failing_primitive") or _last_failed_primitive(
-                    exec_res.calls
-                )
+                program_ok = exec_res.ok
+                stdout_str = exec_res.stdout
+                calls_tuple = exec_res.calls
+                task_success = bool(oracle.get("task_success", False)) and exec_res.ok
+                if not exec_res.ok:
+                    term_reason = f"program_error:{exec_res.error_type}"
+                    detail_code = exec_res.detail_code or "program_error"
+                    failure_code = (
+                        exec_res.failure_code.value
+                        if exec_res.failure_code is not None
+                        else "command_failed"
+                    )
+                    failing_prim = _last_failed_primitive(exec_res.calls)
+                elif task_success:
+                    term_reason = "task_success"
+                    detail_code = None
+                    failure_code = None
+                    failing_prim = None
+                else:
+                    term_reason = "goal_unmet"
+                    detail_code = str(oracle.get("detail_code") or "goal_unmet")
+                    failure_code = "verification_failed"
+                    failing_prim = oracle.get("failing_primitive") or _last_failed_primitive(
+                        exec_res.calls
+                    )
 
             outcome = EpisodeOutcome(
                 task_id=task_spec.task_id,
                 seed=int(seed),
-                program_ok=exec_res.ok,
+                program_ok=program_ok,
                 task_success=task_success,
                 termination_reason=term_reason,
                 steps_used=steps_used,
@@ -227,14 +254,26 @@ class SplitEvaluator:
                 partition=partition,
                 library_hash=lib_hash,
                 program_source=program_source,
-                program_stdout=exec_res.stdout,
-                calls=exec_res.calls,
+                program_stdout=stdout_str,
+                calls=calls_tuple,
                 outcome=outcome,
                 oracle_evidence=oracle,
                 keyframes=keyframes if keyframes else None,
             )
             outcomes.append(outcome)
             artifact_dirs.append(recorded.run_dir)
+            if not task_success and len(failed_traces) < 2:
+                # Seed-scrubbed representative call trace excerpt for LLM diagnosis
+                failed_traces.append(
+                    {
+                        "detail_code": detail_code,
+                        "failing_primitive": failing_prim,
+                        "termination_reason": term_reason,
+                        "steps_used": steps_used,
+                        "stdout_tail": stdout_str[-400:],
+                        "tail_calls": [c.as_dict() for c in calls_tuple[-8:]],
+                    }
+                )
             if not task_success and recorded.keyframe_paths and len(keyframe_refs) < max_sample_keyframes:
                 keyframe_refs.append(
                     {
@@ -256,6 +295,7 @@ class SplitEvaluator:
             failure_clusters=cluster_failures(outcomes),
             artifact_dirs=tuple(artifact_dirs),
             sample_keyframe_refs=tuple(keyframe_refs),
+            sample_failed_traces=tuple(failed_traces),
         )
         summary_path = Path(output_root) / task_spec.task_id / f"{partition}_summary.json"
         summary_path.parent.mkdir(parents=True, exist_ok=True)

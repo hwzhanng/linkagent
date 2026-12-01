@@ -330,18 +330,68 @@ class SkillGradeRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class SkillEditProposal:
+    """Proposed patch to an existing promoted ExecutableSkill or PlaybookEntry."""
+
+    target_kind: str  # "executable" | "playbook"
+    target_id: str
+    reason: str
+    updated_trigger: str | None = None
+    updated_precondition_code: str | None = None
+    updated_code_or_snippet: str | None = None
+    updated_limits: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.target_kind not in {"executable", "playbook"}:
+            raise ValueError("target_kind must be 'executable' or 'playbook'")
+        object.__setattr__(
+            self, "target_id", _validate_id(self.target_id, field_name="target_id")
+        )
+        object.__setattr__(self, "reason", _non_empty(self.reason, field_name="reason"))
+        object.__setattr__(self, "updated_limits", tuple(str(x) for x in self.updated_limits))
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "target_kind": self.target_kind,
+            "target_id": self.target_id,
+            "reason": self.reason,
+            "updated_trigger": self.updated_trigger,
+            "updated_precondition_code": self.updated_precondition_code,
+            "updated_code_or_snippet": self.updated_code_or_snippet,
+            "updated_limits": list(self.updated_limits),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SkillEditProposal:
+        return cls(
+            target_kind=str(data["target_kind"]),
+            target_id=str(data["target_id"]),
+            reason=str(data["reason"]),
+            updated_trigger=data.get("updated_trigger"),
+            updated_precondition_code=data.get("updated_precondition_code"),
+            updated_code_or_snippet=data.get("updated_code_or_snippet"),
+            updated_limits=tuple(data.get("updated_limits") or ()),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class SkillReport:
-    """Output of a Stage-1 Proposer worker: library grades + proposed skills."""
+    """Output of a Stage-1 Proposer worker: library grades + proposed skills/edits."""
 
     task_id: str
     library_hash: str
     grades: tuple[SkillGradeRecord, ...] = ()
     proposed_executable_skills: tuple[ExecutableSkillEntry, ...] = ()
     proposed_playbook_entries: tuple[PlaybookEntry, ...] = ()
+    proposed_edits: tuple[SkillEditProposal, ...] = ()
 
     @property
     def has_proposals(self) -> bool:
-        return bool(self.proposed_executable_skills or self.proposed_playbook_entries)
+        return bool(
+            self.proposed_executable_skills
+            or self.proposed_playbook_entries
+            or self.proposed_edits
+        )
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -354,6 +404,7 @@ class SkillReport:
             "proposed_playbook_entries": [
                 p.as_dict() for p in self.proposed_playbook_entries
             ],
+            "proposed_edits": [e.as_dict() for e in self.proposed_edits],
         }
 
 
@@ -408,6 +459,7 @@ __all__ = [
     "ExecutableSkillEntry",
     "MisfitKind",
     "PlaybookEntry",
+    "SkillEditProposal",
     "SkillGrade",
     "SkillGradeRecord",
     "SkillLifecycleState",

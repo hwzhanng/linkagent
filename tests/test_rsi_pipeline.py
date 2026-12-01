@@ -14,6 +14,7 @@ import unittest
 from module.agent import AgentToolSpec, BaseChatModel, MockChatModel, ModelTurn, TopAgent
 from module.rsi import (
     BlindVerifierRunner,
+    BlockByBlockRunner,
     CampaignConfig,
     CampaignOrchestrator,
     CandidateIterationOutput,
@@ -26,14 +27,17 @@ from module.rsi import (
     SplitEvaluator,
     audit_seed_partitions,
     sanitize_proposal_for_verifier,
+    summarize_campaign_costs,
 )
 from module.sim import (
+    IsaacSimBridgeBackend,
     MockGreenhouseBackend,
     PUBLIC_PRIMITIVE_NAMES,
     build_greenhouse_task_suite,
 )
 from module.skills.library import (
     ExecutableSkillEntry,
+    SkillEditProposal,
     SkillLibraryStore,
     SkillReport,
     VerificationVerdict,
@@ -66,7 +70,9 @@ class _FailingFirstThenSkillReusingProposer:
         *,
         task_spec: GreenhouseTaskSpec,
         library_store: SkillLibraryStore,
+        explore_context: Mapping[str, Any] | None = None,
     ) -> CandidateIterationOutput:
+        del explore_context
         promoted = {s.skill_id for s in library_store.list_promoted_executables()}
         if task_spec.goal_type == "harvest_and_sort_one":
             if "pick_tomato_adaptive" in promoted:
@@ -532,6 +538,19 @@ class RsiEndToEndTests(unittest.TestCase):
                     sys.executable,
                     "-m",
                     "script.run_rsi",
+                    "campaign",
+                    "--run-root",
+                    str(cli_run),
+                    "--library-dir",
+                    str(cli_lib),
+                    "--tasks",
+                    "gh_01_locate_ripe_cluster,gh_02_pick_single_ripe",
+                    "--resume",
+                ],
+                [
+                    sys.executable,
+                    "-m",
+                    "script.run_rsi",
                     "lint",
                     "--library-dir",
                     str(cli_lib),
@@ -544,10 +563,216 @@ class RsiEndToEndTests(unittest.TestCase):
                     "--library-dir",
                     str(cli_lib),
                 ],
+                [
+                    sys.executable,
+                    "-m",
+                    "script.run_rsi",
+                    "stats",
+                    "--run-root",
+                    str(cli_run),
+                ],
+                [
+                    sys.executable,
+                    "-m",
+                    "script.run_rsi",
+                    "grow",
+                    "--eval-root",
+                    str(root / "cli_grow"),
+                    "--library-dir",
+                    str(cli_lib),
+                    "--task-id",
+                    "gh_04_harvest_and_sort_single",
+                    "--seeds",
+                    "1,2",
+                ],
             ):
                 proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
                 parsed = json.loads(proc.stdout)
                 self.assertIsInstance(parsed, dict)
+
+    def test_llm_self_repair_proposed_edits_resume_block_growth_and_telemetry(self) -> None:
+        suite = {t.task_id: t for t in build_greenhouse_task_suite()}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SkillLibraryStore(root / "lib", allowed_primitives=PUBLIC_PRIMITIVE_NAMES)
+
+            # 1. LLM JSON + AST self-repair loop: broken JSON -> forbidden import -> repaired code
+            class _RepairModel(BaseChatModel):
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def invoke(self, messages, tools):
+                    del messages, tools
+                    self.calls += 1
+                    if self.calls == 1:
+                        return ModelTurn(content="not valid json at all", stop_reason="stop")
+                    if self.calls == 2:
+                        return ModelTurn(
+                            content=json.dumps({"program_code": "import os\nresult = {'bad': 1}"}),
+                            stop_reason="stop",
+                        )
+                    return ModelTurn(
+                        content=json.dumps(
+                            {
+                                "program_code": "ctx = get_task_context()\nresult = {'ok': True}\n",
+                                "changelog_note": "repaired cleanly",
+                            }
+                        ),
+                        stop_reason="stop",
+                    )
+
+            rmodel = _RepairModel()
+            llm_prop = LlmProposerStrategy(
+                rmodel,
+                allowed_primitives=sorted(PUBLIC_PRIMITIVE_NAMES),
+                max_format_retries=2,
+            )
+            cand = llm_prop.propose_initial(
+                task_spec=suite["gh_01_locate_ripe_cluster"],
+                library_store=store,
+                explore_context={"zones": ["zone_a"]},
+            )
+            self.assertEqual(3, rmodel.calls)
+            self.assertIn("get_task_context()", cand.program_code)
+
+            # 2. Campaign crash-resume + Stage-0 task_analysis.md + frozen library + cost telemetry
+            cfg = CampaignConfig(
+                dev_seeds=(51, 52, 53),
+                unseen_seeds=(66, 67),
+                heldout_seeds=(1, 2, 3),
+                verify_seed_count=3,
+                max_debug_rounds=3,
+            )
+            run_root = root / "resume_run"
+            orch1 = CampaignOrchestrator(
+                run_root=run_root,
+                library_store=store,
+                backend_factory=MockGreenhouseBackend,
+                config=cfg,
+            )
+            r1 = orch1.run_campaign(
+                (suite["gh_01_locate_ripe_cluster"], suite["gh_02_pick_single_ripe"])
+            )
+            self.assertTrue((run_root / "campaign_state.json").is_file())
+            self.assertTrue(
+                (run_root / "tasks" / "gh_01_locate_ripe_cluster" / "task_analysis.md").is_file()
+            )
+            self.assertTrue(
+                (
+                    run_root
+                    / "tasks"
+                    / "gh_01_locate_ripe_cluster"
+                    / "validation"
+                    / "frozen_library"
+                    / "frozen-manifest.sha256"
+                ).is_file()
+            )
+            self.assertEqual(2, len(r1.task_records))
+
+            # Resume with additional tasks; gh_01 and gh_02 remain done & are not rerun
+            orch2 = CampaignOrchestrator(
+                run_root=run_root,
+                library_store=store,
+                backend_factory=MockGreenhouseBackend,
+                config=cfg,
+            )
+            r2 = orch2.run_campaign(
+                (
+                    suite["gh_01_locate_ripe_cluster"],
+                    suite["gh_02_pick_single_ripe"],
+                    suite["gh_04_harvest_and_sort_single"],
+                    suite["gh_05_multi_grade_sorting"],
+                ),
+                resume=True,
+            )
+            self.assertEqual(4, len(r2.task_records))
+            self.assertGreaterEqual(r2.mean_best_heldout_rate, 0.90)
+
+            # Telemetry summary
+            stats = summarize_campaign_costs(run_root)
+            self.assertGreater(stats.total_episodes, 20)
+            self.assertGreater(stats.total_sim_steps, 100)
+            self.assertIn("heldout", stats.by_partition)
+            self.assertIn("scan_zone", stats.by_primitive)
+
+            # 3. Proposed edit to existing promoted skill goes through Blind Verifier -> v2 + changelog
+            existing = store.get_executable("scan_and_inspect_ripe_cluster")
+            assert existing is not None
+            edit_report = SkillReport(
+                task_id="gh_01_locate_ripe_cluster",
+                library_hash=store.library_hash,
+                proposed_edits=(
+                    SkillEditProposal(
+                        target_kind="executable",
+                        target_id="scan_and_inspect_ripe_cluster",
+                        reason="Clarify trigger and preserve Grade-A check",
+                        updated_trigger="Scanning large greenhouse zones for Grade-A ripe clusters.",
+                        updated_code_or_snippet=existing.code,
+                    ),
+                ),
+            )
+            evaluator = SplitEvaluator(backend_factory=MockGreenhouseBackend)
+            verifier = BlindVerifierRunner(
+                evaluator=evaluator,
+                strategy=DeterministicBlindVerifier(),
+            )
+            ver = verifier.verify_proposals(
+                task_spec=suite["gh_01_locate_ripe_cluster"],
+                skill_report=edit_report,
+                library_store=store,
+                verify_dir=root / "verify_edit",
+                verify_seeds=(51, 52, 53),
+            )
+            self.assertEqual(VerificationVerdict.VERIFIED, ver.verdict)
+            curation = SkillCurator(store).curate_after_verification(
+                report=edit_report, verification=ver
+            )
+            self.assertEqual(("executable:scan_and_inspect_ripe_cluster",), curation.applied_edit_ids)
+            updated_skill = store.get_executable("scan_and_inspect_ripe_cluster")
+            assert updated_skill is not None
+            self.assertEqual(2, updated_skill.version)
+
+            # 4. ASPIRE BEHAVIOR block-by-block growth: 3 blocks on empty library vs 1 block on promoted library!
+            empty_store = SkillLibraryStore(
+                root / "empty_lib", allowed_primitives=PUBLIC_PRIMITIVE_NAMES
+            )
+            runner = BlockByBlockRunner(backend_factory=MockGreenhouseBackend, max_blocks=5)
+            cold_eval = runner.evaluate_frozen_library_agentic(
+                task_spec=suite["gh_05_multi_grade_sorting"],
+                seeds=(1, 2),
+                library_store=empty_store,
+                eval_root=root / "block_cold",
+            )
+            warm_eval = runner.evaluate_frozen_library_agentic(
+                task_spec=suite["gh_05_multi_grade_sorting"],
+                seeds=(1, 2),
+                library_store=store,
+                eval_root=root / "block_warm",
+            )
+            self.assertEqual(1.0, cold_eval["pass_rate"])
+            self.assertEqual(3.0, cold_eval["mean_blocks_used"])
+            self.assertEqual(1.0, warm_eval["pass_rate"])
+            self.assertEqual(1.0, warm_eval["mean_blocks_used"])
+
+            # 5. Evaluator cleanly handles IsaacBridgeTimeoutError without crashing batch
+            timeout_eval = SplitEvaluator(
+                backend_factory=lambda: IsaacSimBridgeBackend(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    fresh_process_per_episode=True,
+                    request_timeout_s=0.2,
+                )
+            )
+            t_res = timeout_eval.evaluate_program(
+                task_spec=suite["gh_01_locate_ripe_cluster"],
+                program_source="result = {'ok': True}\n",
+                seeds=(51,),
+                partition="dev",
+                output_root=root / "timeout_eval",
+                library_store=store,
+                record_keyframes=False,
+            )
+            self.assertEqual(0, t_res.pass_count)
+            self.assertEqual("sim_worker_timeout", t_res.outcomes[0].detail_code)
 
 
 if __name__ == "__main__":

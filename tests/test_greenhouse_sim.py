@@ -6,6 +6,7 @@ import sys
 import unittest
 
 from module.sim import (
+    IsaacBridgeTimeoutError,
     IsaacSimBridgeBackend,
     MockGreenhouseBackend,
     build_greenhouse_task_suite,
@@ -113,6 +114,20 @@ class GreenhouseSimTests(unittest.TestCase):
             self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
             oracle = bridge.evaluate_oracle()
             self.assertIn("task_success", oracle)
+        finally:
+            bridge.close()
+
+    def test_isaac_bridge_kills_hung_worker_on_timeout(self) -> None:
+        suite = build_greenhouse_task_suite()
+        # Simulate a hung Isaac Sim worker that never responds on stdout
+        bridge = IsaacSimBridgeBackend(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            fresh_process_per_episode=True,
+            request_timeout_s=0.25,
+        )
+        try:
+            with self.assertRaises(IsaacBridgeTimeoutError):
+                bridge.reset(suite[0], seed=51)
         finally:
             bridge.close()
 

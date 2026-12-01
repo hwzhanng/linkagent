@@ -8,6 +8,14 @@ from .artifacts import (
     sha256_bytes,
     sha256_file,
 )
+from .block_growth import (
+    BlockAttemptRecord,
+    BlockByBlockRunner,
+    BlockGrowthResult,
+    BlockGrowthStrategy,
+    DeterministicBlockGrowthStrategy,
+    LlmBlockGrowthStrategy,
+)
 from .curriculum import (
     CampaignConfig,
     CampaignOrchestrator,
@@ -49,11 +57,17 @@ from .strategy import (
     ProposerStrategy,
     VerifierStrategy,
 )
+from .telemetry import CampaignCostReport, summarize_campaign_costs
 
 __all__ = [
     "BatchEvalResult",
     "BlindVerifierRunner",
+    "BlockAttemptRecord",
+    "BlockByBlockRunner",
+    "BlockGrowthResult",
+    "BlockGrowthStrategy",
     "CampaignConfig",
+    "CampaignCostReport",
     "CampaignOrchestrator",
     "CampaignReport",
     "CandidateIterationOutput",
@@ -61,6 +75,7 @@ __all__ = [
     "CurriculumDecision",
     "CurriculumScheduler",
     "DeterministicBlindVerifier",
+    "DeterministicBlockGrowthStrategy",
     "DeterministicDiagnosticProposer",
     "DeterministicEvoCandidateGenerator",
     "DirtyWorktreeError",
@@ -71,6 +86,7 @@ __all__ = [
     "EvoSearchResult",
     "FailureCluster",
     "LlmBlindVerifierStrategy",
+    "LlmBlockGrowthStrategy",
     "LlmEvoCandidateGenerator",
     "LlmProposerStrategy",
     "ProposerRunner",
@@ -90,4 +106,5 @@ __all__ = [
     "seal_validation_environment",
     "sha256_bytes",
     "sha256_file",
+    "summarize_campaign_costs",
 ]

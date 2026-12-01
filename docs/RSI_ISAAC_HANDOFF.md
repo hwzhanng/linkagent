@@ -40,14 +40,22 @@ and how to connect it to your Isaac Sim greenhouse simulation on the GPU worksta
       narrowing triggers.
     - Only `VERIFIED` + `SkillLinter`-clean skills can be promoted.
   - `CurriculumScheduler` + `CampaignOrchestrator`: dynamic prerequisite-aware task ordering with
-    anti-starvation override, independent Stage-2 held-out evaluation, **Phase-3 Rerun Sweep**
-    (non-destructive `rerun_02/` when `library_hash` changes), and **Phase-3 `EvoSearchEngine`**
-    ($K$-candidate matrix search with `solved` / `max_iterations` / `plateau` stops).
+    anti-starvation override, Stage-0 one-seed exploration (`task_analysis.md`), atomic crash-resume
+    checkpointing (`campaign_state.json` + `--resume`), per-task frozen library snapshots
+    (`frozen_library/frozen-manifest.sha256`), **Phase-3 Rerun Sweep** (`rerun_02/`), and
+    **Phase-3 `EvoSearchEngine`** ($K$-candidate matrix search).
+  - `BlockByBlockRunner` (`module/rsi/block_growth.py`): ASPIRE BEHAVIOR-1K Isaac Sim long-horizon
+    protocol that grows `policy.py` incrementally block-by-block against observed robot state and
+    evaluates Stage 2 with fresh agents over a frozen Skill Library snapshot.
+  - `summarize_campaign_costs` (`module/rsi/telemetry.py`): ASPIRE `trace_stats.py` parity for
+    wall-clock span vs active/stalled time, simulator steps per partition, and per-primitive
+    failure rates.
 - **Greenhouse + Sorting Workbench Seam (`module/sim/`, `proto/greenhouse.py`, `task/rsi_greenhouse/`)**
   - `MockGreenhouseBackend`: 120 plants / 1,200 tomatoes + 3-bin sorting workbench with realistic
     occlusion, force slip/bruising, silent wrong-bin sorting, step budgets, and RGB PNG keyframes.
   - `IsaacSimBridgeBackend`: isolated subprocess JSON-lines RPC client with
-    `fresh_process_per_episode=True` so Omniverse/PhysX never leaks state across seeds.
+    `fresh_process_per_episode=True`, hard `request_timeout_s` via `selectors`, and `os.killpg`
+    process-group cleanup so hung Isaac Sim processes never leak GPU VRAM.
   - `RsiGreenhouseTask`: dynamically converts every `PROMOTED` executable skill into a live
     `AgentTool` for `TopAgent` + injects State-Now Playbook guidance into the system prompt.
 
@@ -87,7 +95,26 @@ python3 -m script.run_rsi campaign \
   --model-config config/openai_compatible_example.yaml \
   --model-profile openai_gpt_vision
 
-# Lint and inspect the evolved Skill Library
+# Resume an interrupted campaign without re-running completed tasks
+python3 -m script.run_rsi campaign \
+  --run-root outputs/isaac_campaign_01 \
+  --library-dir outputs/isaac_skill_library \
+  --resume \
+  --backend isaac \
+  --isaac-cmd "/path/to/isaac-python /path/to/your_isaac_greenhouse_worker.py" \
+  --isaac-timeout-s 180 \
+  --model-config config/openai_compatible_example.yaml \
+  --model-profile openai_gpt_vision
+
+# Run ASPIRE BEHAVIOR-style block-by-block long-horizon growth on a frozen library
+python3 -m script.run_rsi grow \
+  --eval-root outputs/block_growth_eval \
+  --library-dir outputs/skill_library \
+  --task-id gh_05_multi_grade_sorting \
+  --seeds 1,2,3
+
+# Lint, inspect, and report campaign cost/stall telemetry
 python3 -m script.run_rsi lint --library-dir outputs/skill_library
 python3 -m script.run_rsi inspect --library-dir outputs/skill_library
+python3 -m script.run_rsi stats --run-root outputs/rsi_demo_run
 ```

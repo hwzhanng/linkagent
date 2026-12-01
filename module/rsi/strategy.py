@@ -13,12 +13,14 @@ from module.skills.library import (
     ExecutableSkillEntry,
     MisfitKind,
     PlaybookEntry,
+    SkillEditProposal,
     SkillGrade,
     SkillGradeRecord,
     SkillLibraryStore,
     SkillProvenance,
     SkillReport,
 )
+from module.skills.sandbox import SkillProgramValidator
 from proto.greenhouse import GreenhouseTaskSpec
 from .artifacts import FailureCluster
 from .evaluator import BatchEvalResult
@@ -42,6 +44,7 @@ class ProposerStrategy(Protocol):
         *,
         task_spec: GreenhouseTaskSpec,
         library_store: SkillLibraryStore,
+        explore_context: Mapping[str, Any] | None = None,
     ) -> CandidateIterationOutput: ...
 
     def refine_from_failures(
@@ -87,7 +90,7 @@ class VerifierStrategy(Protocol):
 
 
 class LlmProposerStrategy:
-    """Proposer driven by any ``BaseChatModel`` (supports optional VLM keyframe refs)."""
+    """Proposer driven by any ``BaseChatModel`` with JSON/AST self-repair and VLM keyframes."""
 
     def __init__(
         self,
@@ -95,33 +98,45 @@ class LlmProposerStrategy:
         *,
         allowed_primitives: Sequence[str],
         include_keyframes: bool = True,
+        max_format_retries: int = 2,
     ) -> None:
         self._model = model
         self._allowed_primitives = tuple(sorted(allowed_primitives))
         self._include_keyframes = include_keyframes
+        self._max_format_retries = max(0, int(max_format_retries))
+        self._validator = SkillProgramValidator()
 
     def propose_initial(
         self,
         *,
         task_spec: GreenhouseTaskSpec,
         library_store: SkillLibraryStore,
+        explore_context: Mapping[str, Any] | None = None,
     ) -> CandidateIterationOutput:
-        self._model.reset()
+        explore_txt = (
+            ""
+            if not explore_context
+            else f"\nStage-0 initial scene probe (treat as provisional hypothesis, never hardcode coords):\n"
+            f"{json.dumps(dict(explore_context), ensure_ascii=False)}\n"
+        )
         prompt = (
             "You are a Robotics Skill Proposer in an ASPIRE-style RSI loop.\n"
             "Write a restricted Python program (only `import math`, no dunders, no privileged state) "
             "that solves the greenhouse task and assigns a summary dict to `result`.\n"
             f"Allowed primitives: {', '.join(self._allowed_primitives)}\n"
-            f"Task: {json.dumps(task_spec.as_dict(), ensure_ascii=False)}\n\n"
+            f"Task: {json.dumps(task_spec.as_dict(), ensure_ascii=False)}\n"
+            f"{explore_txt}\n"
             f"{library_store.render_agent_brief()}\n\n"
             'Respond ONLY with JSON: {"program_code": "...", "changelog_note": "...", '
             '"consulted_skill_ids": ["..."]}'
         )
-        turn = self._model.invoke(
-            ({"role": "user", "content": prompt},),
-            (),
+        data = _invoke_json_with_repair(
+            self._model,
+            initial_user_message={"role": "user", "content": prompt},
+            required_code_key="program_code",
+            validator=self._validator,
+            max_retries=self._max_format_retries,
         )
-        data = _extract_json_object(str(turn.content))
         return CandidateIterationOutput(
             program_code=str(data["program_code"]),
             changelog_note=str(data.get("changelog_note", "v00 initial")),
@@ -137,13 +152,19 @@ class LlmProposerStrategy:
         eval_result: BatchEvalResult,
         iteration: int,
     ) -> CandidateIterationOutput:
-        self._model.reset()
         clusters = [c.as_dict() for c in eval_result.failure_clusters]
+        traces_txt = (
+            ""
+            if not eval_result.sample_failed_traces
+            else f"\nRepresentative failed call traces (seed-scrubbed):\n"
+            f"{json.dumps(list(eval_result.sample_failed_traces), ensure_ascii=False)}\n"
+        )
         prompt = (
             f"Iteration {iteration}: debug by FAILURE MODE (never hardcode seed IDs or coordinates).\n"
             f"Current dev pass rate: {eval_result.pass_count}/{eval_result.total_count} "
             f"(mean steps: {eval_result.mean_steps:.1f}/{task_spec.max_steps}).\n"
             f"Failure clusters: {json.dumps(clusters, ensure_ascii=False)}\n"
+            f"{traces_txt}"
             f"Previous code:\n```python\n{previous_code}\n```\n\n"
             f"{library_store.render_agent_brief()}\n\n"
             'Respond ONLY with JSON: {"program_code": "...", "changelog_note": "...", '
@@ -152,8 +173,13 @@ class LlmProposerStrategy:
         user_msg: dict[str, Any] = {"role": "user", "content": prompt}
         if self._include_keyframes and eval_result.sample_keyframe_refs:
             user_msg["image_refs"] = list(eval_result.sample_keyframe_refs)
-        turn = self._model.invoke((user_msg,), ())
-        data = _extract_json_object(str(turn.content))
+        data = _invoke_json_with_repair(
+            self._model,
+            initial_user_message=user_msg,
+            required_code_key="program_code",
+            validator=self._validator,
+            max_retries=self._max_format_retries,
+        )
         return CandidateIterationOutput(
             program_code=str(data["program_code"]),
             changelog_note=str(data.get("changelog_note", f"v{iteration:02d} refine")),
@@ -170,7 +196,6 @@ class LlmProposerStrategy:
         unseen_result: BatchEvalResult,
         consulted_skill_ids: Sequence[str],
     ) -> SkillReport:
-        self._model.reset()
         prompt = (
             "Distill reusable skills and grade every consulted skill from this task.\n"
             "Rules: NEVER mention specific seed numbers; executable skills must define `def run(...)` "
@@ -181,10 +206,16 @@ class LlmProposerStrategy:
             f"Consulted skills: {list(consulted_skill_ids)}\n"
             f"Selected code:\n```python\n{best_code}\n```\n\n"
             'Respond ONLY with JSON matching {"grades": [...], '
-            '"proposed_executable_skills": [...], "proposed_playbook_entries": [...]}'
+            '"proposed_executable_skills": [...], "proposed_playbook_entries": [...], '
+            '"proposed_edits": [...]}'
         )
-        turn = self._model.invoke(({"role": "user", "content": prompt},), ())
-        data = _extract_json_object(str(turn.content))
+        data = _invoke_json_with_repair(
+            self._model,
+            initial_user_message={"role": "user", "content": prompt},
+            required_code_key=None,
+            validator=self._validator,
+            max_retries=self._max_format_retries,
+        )
         grades = tuple(
             SkillGradeRecord(
                 target_kind=str(g["target_kind"]),
@@ -214,26 +245,34 @@ class LlmProposerStrategy:
             PlaybookEntry.from_dict({**p, "provenance": prov.as_dict()})
             for p in (data.get("proposed_playbook_entries") or ())
         )
+        edits = tuple(
+            SkillEditProposal.from_dict(ed)
+            for ed in (data.get("proposed_edits") or ())
+        )
         return SkillReport(
             task_id=task_spec.task_id,
             library_hash=library_store.library_hash,
             grades=grades,
             proposed_executable_skills=execs,
             proposed_playbook_entries=pbs,
+            proposed_edits=edits,
         )
 
 
 class LlmBlindVerifierStrategy:
-    """Blind Verifier powered by ``BaseChatModel`` with strict proposer isolation."""
+    """Blind Verifier powered by ``BaseChatModel`` with strict proposer isolation & self-repair."""
 
     def __init__(
         self,
         model: BaseChatModel,
         *,
         allowed_primitives: Sequence[str],
+        max_format_retries: int = 2,
     ) -> None:
         self._model = model
         self._allowed_primitives = tuple(sorted(allowed_primitives))
+        self._max_format_retries = max(0, int(max_format_retries))
+        self._validator = SkillProgramValidator()
 
     def synthesize_from_proposal(
         self,
@@ -244,7 +283,6 @@ class LlmBlindVerifierStrategy:
         attempt: int,
         previous_failures: Sequence[FailureCluster],
     ) -> str:
-        self._model.reset()
         fail_text = (
             ""
             if not previous_failures
@@ -261,8 +299,13 @@ class LlmBlindVerifierStrategy:
             f"{fail_text}\n\n"
             'Respond ONLY with JSON: {"program_code": "..."}'
         )
-        turn = self._model.invoke(({"role": "user", "content": prompt},), ())
-        data = _extract_json_object(str(turn.content))
+        data = _invoke_json_with_repair(
+            self._model,
+            initial_user_message={"role": "user", "content": prompt},
+            required_code_key="program_code",
+            validator=self._validator,
+            max_retries=self._max_format_retries,
+        )
         return str(data["program_code"])
 
 
@@ -285,7 +328,9 @@ class DeterministicDiagnosticProposer:
         *,
         task_spec: GreenhouseTaskSpec,
         library_store: SkillLibraryStore,
+        explore_context: Mapping[str, Any] | None = None,
     ) -> CandidateIterationOutput:
+        del explore_context
         promoted = {s.skill_id for s in library_store.list_promoted_executables()}
         consulted: list[str] = []
 
@@ -694,9 +739,9 @@ class DeterministicBlindVerifier:
         previous_failures: Sequence[FailureCluster],
     ) -> str:
         del library_brief, attempt, previous_failures
-        # Extract proposed executable skill blocks from sanitized proposal markdown
+        # Extract proposed executable skill blocks OR edited executable skill blocks
         pattern = re.compile(
-            r"### Executable Skill: `([a-z][a-z0-9_]*)`.*?```python\n(.*?)```",
+            r"### (?:Executable Skill|Skill Edit \(executable\)): `([a-z][a-z0-9_]*)`.*?```python\n(.*?)```",
             re.DOTALL,
         )
         found = pattern.findall(sanitized_proposal_markdown)
@@ -758,6 +803,67 @@ def _driver_for_verified_skills(
         )
     first = proposed_names[0]
     return f"result = {first}()\n"
+
+
+def _invoke_json_with_repair(
+    model: BaseChatModel,
+    *,
+    initial_user_message: Mapping[str, Any],
+    required_code_key: str | None,
+    validator: SkillProgramValidator,
+    max_retries: int = 2,
+) -> dict[str, Any]:
+    """Invoke a chat model expecting JSON (+ optional AST-valid code) with bounded self-repair."""
+
+    model.reset()
+    transcript: list[dict[str, Any]] = [dict(initial_user_message)]
+    last_error = ""
+    for attempt in range(max_retries + 1):
+        turn = model.invoke(tuple(transcript), ())
+        raw_text = str(turn.content)
+        transcript.append({"role": "assistant", "content": raw_text})
+        try:
+            data = _extract_json_object(raw_text)
+        except Exception as exc:
+            last_error = f"JSON parse error: {exc}"
+            if attempt < max_retries:
+                transcript.append(
+                    {
+                        "role": "user",
+                        "content": f"Your previous output could not be parsed ({last_error}). "
+                        "Return ONLY a single valid JSON object matching the requested schema.",
+                    }
+                )
+                continue
+            raise ValueError(last_error) from exc
+
+        if required_code_key is not None:
+            code = data.get(required_code_key)
+            if not isinstance(code, str) or not code.strip():
+                last_error = f"missing non-empty string field {required_code_key!r}"
+            else:
+                tree, issues = validator.validate_source(code)
+                errors = [i for i in issues if i.severity == "error"]
+                if tree is not None and not errors:
+                    return data
+                last_error = "; ".join(f"{e.code}: {e.message}" for e in errors) or "invalid syntax"
+
+            if attempt < max_retries:
+                transcript.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your `{required_code_key}` failed sandbox AST validation: {last_error}. "
+                            "Fix the code (no forbidden imports, no dunders, no privileged identifiers) "
+                            "and return ONLY the repaired JSON object."
+                        ),
+                    }
+                )
+                continue
+            return data
+
+        return data
+    raise ValueError(last_error or "model repair loop exhausted")
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:

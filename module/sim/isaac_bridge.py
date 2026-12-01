@@ -1,24 +1,13 @@
 """SDK-neutral subprocess/JSON-RPC bridge for running Isaac Sim on a GPU workstation.
 
-Keeps ``module/`` 100% free of ``omni`` / ``isaaclab`` / ``torch`` imports while
-implementing ASPIRE's Isaac Sim best practice: optional fresh worker process per
-episode so PhysX and Omniverse state never leak across seeds.
-
-Worker JSON-lines protocol (stdin -> stdout, one JSON object per line):
-  Request:  {"op": "reset", "task_spec": {...}, "seed": 51}
-  Response: {"ok": true, "result": {...}}
-  Request:  {"op": "scene_signature"}
-  Response: {"ok": true, "result": "<sha256-prefix>"}
-  Request:  {"op": "call_primitive", "name": "scan_zone", "args": [], "kwargs": {...}}
-  Response: {"ok": true, "result": {...}}
-  Request:  {"op": "steps_used"}
-  Response: {"ok": true, "result": 42}
-  Request:  {"op": "evaluate_oracle"}
-  Response: {"ok": true, "result": {"task_success": true, ...}}
-  Request:  {"op": "capture_keyframe", "label": "before_pick"}
-  Response: {"ok": true, "result_b64": "<base64-png-or-null>"}
-  Request:  {"op": "close"}
-  Response: {"ok": true}
+Implements ASPIRE's Isaac Sim operational safeguards:
+- Zero ``omni`` / ``isaaclab`` / ``torch`` imports in core ``module/``.
+- ``fresh_process_per_episode=True`` default so PhysX/Omniverse state never leaks.
+- Dedicated process group (``start_new_session=True``) + hard ``request_timeout_s``
+  via ``selectors`` so hung Isaac Sim workers are killed cleanly with ``os.killpg``
+  and never orphan GPU VRAM.
+- Tolerates known Isaac Sim shutdown exit code 139 (-11/SIGSEGV) after ``close``
+  acknowledgement, judging episodes strictly by RPC outcome rather than teardown code.
 """
 
 from __future__ import annotations
@@ -26,7 +15,11 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Mapping, Sequence
 import json
+import os
+import selectors
+import signal
 import subprocess
+import time
 from typing import Any
 
 from proto.greenhouse import GreenhouseTaskSpec
@@ -35,6 +28,10 @@ from .ports import PUBLIC_PRIMITIVE_NAMES
 
 class IsaacBridgeError(RuntimeError):
     """Raised when the isolated Isaac Sim worker process fails or violates protocol."""
+
+
+class IsaacBridgeTimeoutError(IsaacBridgeError):
+    """Raised when an Isaac Sim worker hangs past ``request_timeout_s`` and is killed."""
 
 
 class IsaacSimBridgeBackend:
@@ -50,11 +47,15 @@ class IsaacSimBridgeBackend:
     ) -> None:
         if not worker_command or not all(isinstance(arg, str) and arg for arg in worker_command):
             raise ValueError("worker_command must be a non-empty sequence of strings")
+        if isinstance(request_timeout_s, bool) or not isinstance(
+            request_timeout_s, (int, float)
+        ) or float(request_timeout_s) <= 0.0:
+            raise ValueError("request_timeout_s must be > 0")
         self._worker_command = tuple(worker_command)
         self._cwd = cwd
         self._fresh_process_per_episode = bool(fresh_process_per_episode)
         self._request_timeout_s = float(request_timeout_s)
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
         self._closed = False
 
     def reset(self, task_spec: GreenhouseTaskSpec, seed: int) -> dict[str, Any]:
@@ -80,10 +81,10 @@ class IsaacSimBridgeBackend:
         return str(resp.get("result", ""))
 
     def public_primitives(self) -> Mapping[str, Callable[..., Any]]:
-        primitives: dict[str, Callable[..., Any]] = {}
-        for name in sorted(PUBLIC_PRIMITIVE_NAMES):
-            primitives[name] = self._make_primitive_proxy(name)
-        return primitives
+        return {
+            name: self._make_primitive_proxy(name)
+            for name in sorted(PUBLIC_PRIMITIVE_NAMES)
+        }
 
     def steps_used(self) -> int:
         resp = self._rpc({"op": "steps_used"})
@@ -132,9 +133,23 @@ class IsaacSimBridgeBackend:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            start_new_session=True,
         )
+
+    def _kill_process_group(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except ProcessLookupError:
+            pass
+        except Exception:
+            proc.kill()
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
 
     def _stop_worker(self) -> None:
         proc = self._proc
@@ -143,32 +158,77 @@ class IsaacSimBridgeBackend:
             return
         try:
             if proc.poll() is None and proc.stdin is not None:
-                proc.stdin.write(json.dumps({"op": "close"}) + "\n")
-                proc.stdin.flush()
-                proc.wait(timeout=5.0)
+                try:
+                    proc.stdin.write((json.dumps({"op": "close"}) + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                try:
+                    # Wait briefly for graceful teardown (exit 0 or known Isaac SIGSEGV 139/-11)
+                    proc.wait(timeout=min(5.0, self._request_timeout_s))
+                except subprocess.TimeoutExpired:
+                    self._kill_process_group(proc)
         except Exception:
-            proc.kill()
-            proc.wait(timeout=5.0)
+            self._kill_process_group(proc)
         finally:
-            if proc.stdin is not None:
-                proc.stdin.close()
-            if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                proc.stderr.close()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+
+    def _readline_with_timeout(self, proc: subprocess.Popen[bytes]) -> bytes:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        buf = bytearray()
+        deadline = time.monotonic() + self._request_timeout_s
+        selector = selectors.DefaultSelector()
+        try:
+            selector.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    self._kill_process_group(proc)
+                    self._proc = None
+                    raise IsaacBridgeTimeoutError(
+                        f"Isaac Sim worker timed out after {self._request_timeout_s:.2f}s "
+                        "and its process group was killed to prevent GPU VRAM leak"
+                    )
+                events = selector.select(timeout=min(0.25, remaining))
+                if not events:
+                    if proc.poll() is not None and not buf:
+                        return b""
+                    continue
+                chunk = os.read(fd, 1)
+                if not chunk:
+                    return bytes(buf)
+                buf.extend(chunk)
+                if chunk == b"\n":
+                    return bytes(buf)
+        finally:
+            selector.close()
 
     def _rpc(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         if self._proc is None or self._proc.poll() is not None:
             raise IsaacBridgeError("Isaac Sim worker process is not running")
         assert self._proc.stdin is not None and self._proc.stdout is not None
-        line = json.dumps(request, ensure_ascii=False)
-        self._proc.stdin.write(line + "\n")
-        self._proc.stdin.flush()
-        raw = self._proc.stdout.readline()
+        line = (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            self._proc.stdin.write(line)
+            self._proc.stdin.flush()
+        except BrokenPipeError as exc:
+            raise IsaacBridgeError("Isaac Sim worker closed stdin unexpectedly") from exc
+
+        raw_bytes = self._readline_with_timeout(self._proc)
+        raw = raw_bytes.decode("utf-8", errors="replace").strip()
         if not raw:
             err = ""
-            if self._proc.stderr is not None:
-                err = self._proc.stderr.read()[:512]
+            if self._proc is not None and self._proc.stderr is not None:
+                try:
+                    err = self._proc.stderr.read(512).decode("utf-8", errors="replace")
+                except Exception:
+                    err = ""
             raise IsaacBridgeError(f"Isaac Sim worker exited unexpectedly: {err}")
         try:
             resp = json.loads(raw)
@@ -181,4 +241,4 @@ class IsaacSimBridgeBackend:
         return resp
 
 
-__all__ = ["IsaacBridgeError", "IsaacSimBridgeBackend"]
+__all__ = ["IsaacBridgeError", "IsaacBridgeTimeoutError", "IsaacSimBridgeBackend"]
