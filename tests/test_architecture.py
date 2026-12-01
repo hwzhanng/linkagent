@@ -137,13 +137,18 @@ class ArchitectureBoundaryTests(unittest.TestCase):
 
     def test_registries_are_explicit_and_only_expose_reviewed_implementations(self) -> None:
         self.assertEqual(
-            {"mock", "ark_anthropic_messages", "ark_openai_responses"},
+            {
+                "mock",
+                "ark_anthropic_messages",
+                "ark_openai_responses",
+                "openai_chat_completions",
+            },
             set(MODEL_REGISTRY),
         )
         self.assertEqual({"mock"}, set(ENV_REGISTRY))
         self.assertEqual({"mock"}, set(PERCEPTION_REGISTRY))
         self.assertEqual({"mock"}, set(MANIPULATION_REGISTRY))
-        self.assertEqual({"locate_target"}, set(TASK_REGISTRY))
+        self.assertEqual({"locate_target", "rsi_greenhouse"}, set(TASK_REGISTRY))
 
     def test_shipped_config_contains_no_credential_fields(self) -> None:
         secret_names = {

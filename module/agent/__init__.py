@@ -17,6 +17,7 @@ __all__ = [
     "MockChatModel",
     "ModelBuilder",
     "ModelTurn",
+    "OpenAIChatCompletionsModel",
     "RecoverableToolError",
     "ToolCall",
     "TopAgent",
@@ -47,6 +48,10 @@ _EXPORTS = {
     "build_model": ("module.agent.models.factory", "build_model"),
     "register_model": ("module.agent.models.factory", "register_model"),
     "MockChatModel": ("module.agent.models.mock", "MockChatModel"),
+    "OpenAIChatCompletionsModel": (
+        "module.agent.models.openai_compatible",
+        "OpenAIChatCompletionsModel",
+    ),
     "ArkAnthropicMessagesModel": (
         "module.agent.models.ark",
         "ArkAnthropicMessagesModel",

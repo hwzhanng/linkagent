@@ -7,7 +7,9 @@ from typing import Any
 
 __all__ = [
     "Action",
+    "EpisodeOutcome",
     "GraspCandidate",
+    "GreenhouseTaskSpec",
     "Observation",
     "Pose",
     "Result",
@@ -18,7 +20,9 @@ __all__ = [
 
 _EXPORTS = {
     "Action": ("proto._base_proto", "Action"),
+    "EpisodeOutcome": ("proto.greenhouse", "EpisodeOutcome"),
     "GraspCandidate": ("proto.manipulation", "GraspCandidate"),
+    "GreenhouseTaskSpec": ("proto.greenhouse", "GreenhouseTaskSpec"),
     "Observation": ("proto._base_proto", "Observation"),
     "Pose": ("proto.manipulation", "Pose"),
     "Result": ("proto._base_proto", "Result"),

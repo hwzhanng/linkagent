@@ -1,0 +1,25 @@
+{
+  "openai_gpt_vision": {
+    "type": "openai_chat_completions",
+    "model": "gpt-4o",
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "timeout_s": 60.0,
+    "max_output_tokens": 4096,
+    "max_retries": 2,
+    "retry_backoff_s": 1.0,
+    "enable_vision": true
+  },
+  "local_vllm_server": {
+    "type": "openai_chat_completions",
+    "model": "Qwen/Qwen2.5-Coder-32B-Instruct",
+    "base_url": "http://127.0.0.1:8000/v1",
+    "api_key_env": "LOCAL_VLLM_API_KEY",
+    "require_api_key": false,
+    "allow_loopback_http": true,
+    "timeout_s": 120.0,
+    "max_output_tokens": 4096,
+    "max_retries": 1,
+    "enable_vision": false
+  }
+}

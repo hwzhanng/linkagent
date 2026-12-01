@@ -11,6 +11,7 @@ from module.agent.models.ark import (
 )
 from module.agent.models.base import BaseChatModel
 from module.agent.models.mock import MockChatModel
+from module.agent.models.openai_compatible import OpenAIChatCompletionsModel
 
 
 ModelBuilder: TypeAlias = Callable[..., BaseChatModel]
@@ -22,6 +23,7 @@ MODEL_REGISTRY: dict[str, ModelBuilder] = {
     "ark_anthropic_messages": ArkAnthropicMessagesModel,
     "ark_openai_responses": ArkOpenAIResponsesModel,
     "mock": MockChatModel,
+    "openai_chat_completions": OpenAIChatCompletionsModel,
 }
 
 

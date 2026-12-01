@@ -13,6 +13,7 @@ __all__ = [
     "MODEL_REGISTRY",
     "MockChatModel",
     "ModelBuilder",
+    "OpenAIChatCompletionsModel",
     "build_model",
     "register_model",
     "JsonTransport",
@@ -39,6 +40,10 @@ _EXPORTS = {
     "build_model": ("module.agent.models.factory", "build_model"),
     "register_model": ("module.agent.models.factory", "register_model"),
     "MockChatModel": ("module.agent.models.mock", "MockChatModel"),
+    "OpenAIChatCompletionsModel": (
+        "module.agent.models.openai_compatible",
+        "OpenAIChatCompletionsModel",
+    ),
     "JsonTransport": ("module.agent.models._http", "JsonTransport"),
     "ProviderConfigurationError": (
         "module.agent.models._http",

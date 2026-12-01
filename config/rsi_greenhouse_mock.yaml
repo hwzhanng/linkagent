@@ -1,0 +1,30 @@
+{
+  "models_file": "_model.yaml",
+  "perception_file": "_perception.yaml",
+  "agent": {
+    "model": "offline_mock",
+    "max_iterations": 8,
+    "max_tool_calls": 16,
+    "max_tool_calls_per_turn": 4
+  },
+  "env": {
+    "type": "mock",
+    "observations": [
+      {
+        "sequence": 0,
+        "timestamp_s": 0.0,
+        "metadata": {}
+      }
+    ]
+  },
+  "task": {
+    "type": "rsi_greenhouse",
+    "task_id": "gh_01_locate_ripe_cluster",
+    "skill_library_dir": "outputs/skill_library",
+    "seed": 51,
+    "backend_type": "mock_greenhouse"
+  },
+  "runtime": {
+    "max_steps": 3
+  }
+}

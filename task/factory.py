@@ -50,6 +50,8 @@ def build_task(
 
 # Concrete imports are explicit registrations, not directory scanning.
 from task.locate_target import LocateTargetTask  # noqa: E402
+from task.rsi_greenhouse import RsiGreenhouseTask  # noqa: E402
 
 
 register_task("locate_target", LocateTargetTask)
+register_task("rsi_greenhouse", RsiGreenhouseTask)
